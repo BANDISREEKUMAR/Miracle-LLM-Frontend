@@ -74,6 +74,16 @@ export function useSpeechRecognition({
     setError(null);
   }, []);
 
+  const detachRecognition = useCallback((recognition: SpeechRecognition) => {
+    recognition.onstart = null;
+    recognition.onresult = null;
+    recognition.onerror = null;
+    recognition.onend = null;
+    recognition.onaudiostart = null;
+    recognition.onaudioend = null;
+    recognition.onnomatch = null;
+  }, []);
+
   const stop = useCallback(() => {
     shouldBeListeningRef.current = false;
     const recognition = recognitionRef.current;
@@ -81,13 +91,30 @@ export function useSpeechRecognition({
       setListeningState(false);
       return;
     }
+
+    // Detach handlers that should not fire after a manual stop. Keep onend so the
+    // actual SpeechRecognition instance can report its final state.
+    recognition.onstart = null;
+    recognition.onresult = null;
+    recognition.onerror = null;
+
     try {
       recognition.stop();
     } catch {
-      // Ignore stop errors (e.g. already stopped).
-      setListeningState(false);
+      try {
+        recognition.abort();
+      } catch {
+        // Ignore cleanup errors.
+      }
+
+      // If stopping/aborting failed, force local cleanup to avoid a stuck UI state.
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+        detachRecognition(recognition);
+        setListeningState(false);
+      }
     }
-  }, [setListeningState]);
+  }, [detachRecognition, setListeningState]);
 
   const start = useCallback(() => {
     if (!RecognitionCtor) {
@@ -97,8 +124,9 @@ export function useSpeechRecognition({
       return;
     }
 
-    // If already listening, stop first to avoid duplicate sessions.
-    if (isListeningRef.current) {
+    // Toggle off if a session is active or still starting. This prevents multiple
+    // SpeechRecognition instances on mobile where onstart can be delayed.
+    if (shouldBeListeningRef.current || isListeningRef.current || recognitionRef.current) {
       stop();
       return;
     }
@@ -113,10 +141,12 @@ export function useSpeechRecognition({
     recognition.maxAlternatives = 1;
 
     recognition.onstart = () => {
+      if (recognitionRef.current !== recognition) return;
       setListeningState(true);
     };
 
     recognition.onresult = (event: SpeechRecognitionEvent) => {
+      if (recognitionRef.current !== recognition) return;
       const parts: string[] = [];
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         const result = event.results[i];
@@ -132,24 +162,39 @@ export function useSpeechRecognition({
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
+      if (recognitionRef.current !== recognition) return;
+
       // "aborted" is expected when we stop manually.
       if (event.error === 'aborted' && !shouldBeListeningRef.current) {
         return;
       }
-      // "no-speech" is common; report it but don't leave a broken session running.
+
       const message = getErrorMessage(event.error);
       setError(message);
       onErrorRef.current?.(message);
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed' || event.error === 'audio-capture') {
+
+      // Permission / capture errors should end the session immediately.
+      if (
+        event.error === 'not-allowed' ||
+        event.error === 'service-not-allowed' ||
+        event.error === 'audio-capture'
+      ) {
         shouldBeListeningRef.current = false;
+        try {
+          recognition.abort();
+        } catch {
+          // Ignore abort errors; onend will reconcile state when possible.
+        }
       }
     };
 
     recognition.onend = () => {
-      setListeningState(false);
+      if (recognitionRef.current !== recognition) return;
       recognitionRef.current = null;
-      // We intentionally do not auto-restart. The user controls start/stop.
       shouldBeListeningRef.current = false;
+      detachRecognition(recognition);
+      setListeningState(false);
+      // We intentionally do not auto-restart. The user controls start/stop.
     };
 
     recognitionRef.current = recognition;
@@ -159,13 +204,16 @@ export function useSpeechRecognition({
       recognition.start();
     } catch {
       shouldBeListeningRef.current = false;
-      recognitionRef.current = null;
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+      }
+      detachRecognition(recognition);
       setListeningState(false);
       const message = 'Could not start voice input. Please check microphone permissions and try again.';
       setError(message);
       onErrorRef.current?.(message);
     }
-  }, [RecognitionCtor, language, setListeningState, stop]);
+  }, [RecognitionCtor, detachRecognition, language, setListeningState, stop]);
 
   useEffect(() => {
     return () => {
@@ -173,18 +221,16 @@ export function useSpeechRecognition({
       const recognition = recognitionRef.current;
       recognitionRef.current = null;
       if (recognition) {
-        recognition.onstart = null;
-        recognition.onresult = null;
-        recognition.onerror = null;
-        recognition.onend = null;
+        detachRecognition(recognition);
         try {
           recognition.abort();
         } catch {
           // Ignore cleanup errors.
         }
       }
+      isListeningRef.current = false;
     };
-  }, []);
+  }, [detachRecognition]);
 
   return {
     isSupported,
